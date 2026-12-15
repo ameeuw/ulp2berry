@@ -34,9 +34,16 @@
 # is used. With `ntp_check` the clock is given back to NTP after the uplink
 # and the difference is logged (test with WiFi on).
 #
+# Wake time: the deep-sleep timer runs on the RC oscillator and was about 1 %
+# fast on the test board (36 s per hour). Each timer wake compares the boot
+# time with the wake it was meant for and corrects the next sleep length. A
+# wake before the period boundary finds no complete period and sleeps the
+# rest (two short wakes instead of one).
+#
 # LP RAM: 8 words in the unused column slots of the history ring header
 # (lp_uart_sml.be H_SCRATCH, needs a ring with at most 4 columns):
-#   0 magic  1 UTC - secIndex (s)  2 ... and ms  3 UTC of that anchor
+#   0 magic  1 UTC - secIndex (s)  2 ... and ms (bits 0-9) | deep-sleep timer correction in ppm (signed, bits 10-31)
+#   3 UTC of that anchor
 #   4 LP time units per 1000 s  5 next LoRaWAN FCnt + 1 (0: none)
 #   6 cycles (bits 0-15) | fast wakes left (16-23) | RegOpMode read back before the last sleep (24-31)
 #   7 awake time of the last cycle (bits 0-15) | longest (16-31), in 10 ms
@@ -118,6 +125,7 @@ class lp_uart_sml_battery_class
   var anchor_ms             # millis of the last anchor update
   var last_s                # last every-second tick (millis / 1000)
   var aligned
+  var wake_err_ms           # timer wake: boot time - target (negative: early)
 
   def init()
     self.state = "awake"
@@ -170,6 +178,7 @@ class lp_uart_sml_battery_class
     self.no_hold = ((self.sget(self.S_CYCLES) >> 16) & 0xFF) > 0     # BatFlow {"fast":n}
     if t != nil
       self.set_time(t)
+      if self.cause == 4 self.corr_update(t) end
     else
       self.ref_ntp()
     end
@@ -226,6 +235,33 @@ class lp_uart_sml_battery_class
   end
 
   def s_valid() return self.s_usable() && self.sget(self.S_MAGIC) == self.MAGIC end
+
+  # deep-sleep timer correction in ppm (positive: the timer is fast, sleep longer)
+  def corr_get() return self.s_valid() ? (self.sget(self.S_OFF_MS) >> 10) : 0 end
+  def corr_set(c)
+    if c > 80000 c = 80000 end
+    if c < -80000 c = -80000 end
+    self.sset(self.S_OFF_MS, (self.sget(self.S_OFF_MS) & 0x3FF) | (c << 10))
+  end
+
+  # A timer wake: how far from its target (offset_s after a multiple of
+  # period_s) did the board boot? t: the rebuilt time. Corrects the next sleeps.
+  def corr_update(t)
+    var P = self.cfg["period_s"]
+    var boot_ms = t[1] - t[2] - 350                # ms after t[0]; ~350 ms from the wake to millis() = 0
+    var rel = (t[0] - self.cfg["offset_s"]) % P    # s after the last target
+    var e                                          # ms, positive: early
+    if rel > P / 2
+      e = (P - rel) * 1000 - boot_ms
+    else
+      e = -(rel * 1000 + boot_ms)
+    end
+    self.wake_err_ms = -e
+    var lim = P * 100                              # 10 % of the period, else it was not a wake at the target
+    if lim > 2000000 lim = 2000000 end
+    if e > lim || e < -lim return end
+    self.corr_set(self.corr_get() + e * 1000 / P)
+  end
 
   def s_init()
     if self.s_valid() return true end
@@ -294,7 +330,7 @@ class lp_uart_sml_battery_class
       off -= 1
     end
     self.sset(self.S_OFF_S, off)
-    self.sset(self.S_OFF_MS, x)
+    self.sset(self.S_OFF_MS, x | (self.corr_get() << 10))
     self.sset(self.S_ANCHOR, n[0])
     self.cal_update(n[0], false)
     self.anchor_ms = tasmota.millis()
@@ -327,7 +363,7 @@ class lp_uart_sml_battery_class
     var r = self.sec_read()
     var t = nil
     if r != nil
-      var ms = self.sget(self.S_OFF_MS) + r[1]
+      var ms = (self.sget(self.S_OFF_MS) & 0x3FF) + r[1]
       t = [r[0] + self.sget(self.S_OFF_S) + ms / 1000, ms % 1000, m, "sec", r[1]]
     end
     var sr = self.sget(self.S_RATE)
@@ -467,14 +503,18 @@ class lp_uart_sml_battery_class
     self.go_sleep()
   end
 
-  # seconds until offset_s after the next multiple of period_s
+  # Seconds to sleep: until offset_s after the next multiple of period_s. The
+  # boundary this wake belongs to counts as done from offset_s / 2 after it
+  # (the LP core closes its interval a few s after the boundary at most); an
+  # earlier wake sleeps the rest. Stretched by the timer correction.
   def sleep_seconds()
     var P = self.cfg["period_s"]
     var O = self.cfg["offset_s"]
     var t = self.now()[0]
-    var n = ((t - O) / P + 1) * P + O - t
-    if n < 20 n += P end
-    if n < 5 || n > P + 20 n = P end
+    var since = t % P                              # s since the last boundary
+    var n = (since >= O / 2 ? P : 0) + O - since
+    if n < 3 n = 3 end
+    n += (n * (self.corr_get() / 100)) / 10000
     return n
   end
 
@@ -541,7 +581,7 @@ class lp_uart_sml_battery_class
     return xfer(0x0100)
   end
 
-  # utc,cause,cycle,awake_ms,done_ms,time_src,tel_age_ms,ntp_diff_ms,probe,periods,uplinks,fcnt0,note,sleep_s
+  # utc,cause,cycle,awake_ms,done_ms,time_src,tel_age_ms,ntp_diff_ms,probe,periods,uplinks,fcnt0,note,sleep_s,wake_err_ms
   def log_cycle(cycles, n)
     try
       if path.exists(self.LOG)
@@ -555,7 +595,7 @@ class lp_uart_sml_battery_class
       var pr = self.probe != nil && self.probe[0] != nil ? f"{self.probe[0]:02X}" : ""
       var note = v(s.find("err", s.find("note")))
       var f = open(self.LOG, "a")
-      f.write(f"{self.now()[0]},{self.cause},{cycles},{tasmota.millis()},{v(self.done_ms)},{self.t_ref[3]},{v(self.t_ref[4])},{v(self.ntp_diff_ms)},{pr},{v(s.find('periods'))},{v(s.find('uplinks'))},{v(s.find('fcnt0'))},{note},{n}\n")
+      f.write(f"{self.now()[0]},{self.cause},{cycles},{tasmota.millis()},{v(self.done_ms)},{self.t_ref[3]},{v(self.t_ref[4])},{v(self.ntp_diff_ms)},{pr},{v(s.find('periods'))},{v(s.find('uplinks'))},{v(s.find('fcnt0'))},{note},{n},{v(self.wake_err_ms)}\n")
       f.close()
     except .. as e, m
       log(f"BAT: log failed: {e} {m}", 2)
@@ -664,7 +704,8 @@ class lp_uart_sml_battery_class
     var ms = tasmota.millis()
     var s = {"state": self.state, "phase": self.phase, "why": self.state == "awake" ? self.why : nil, "wake_cause": self.cause,
              "deep_sleep_wake": self.deep, "uptime_ms": ms, "clock": self.clock, "cfg": self.cfg, "probe": self.probe,
-             "done_ms": self.done_ms, "sent": self.sent, "ntp_diff_ms": self.ntp_diff_ms, "aligned": self.aligned}
+             "done_ms": self.done_ms, "sent": self.sent, "ntp_diff_ms": self.ntp_diff_ms, "aligned": self.aligned,
+             "wake_err_ms": self.wake_err_ms}
     if self.state == "awake" && !self.fatal
       var left = (self.window_end - ms) / 1000
       s["window_left_s"] = left > 0 ? left : 0
@@ -677,7 +718,8 @@ class lp_uart_sml_battery_class
       var w7 = self.sget(self.S_AWAKE)
       var f = self.sget(self.S_FCNT)
       s["lp_ram"] = {"anchor_utc": self.sget(self.S_ANCHOR), "utc_minus_secindex": self.sget(self.S_OFF_S),
-                     "off_ms": self.sget(self.S_OFF_MS), "lt_rate": self.sget(self.S_RATE) / 1000.0,
+                     "off_ms": self.sget(self.S_OFF_MS) & 0x3FF, "sleep_corr_ppm": self.corr_get(),
+                     "lt_rate": self.sget(self.S_RATE) / 1000.0,
                      "fcnt": f > 0 ? f - 1 : nil, "cycles": w6 & 0xFFFF, "fast": (w6 >> 16) & 0xFF,
                      "last_opmode": (w6 >> 24) & 0xFF, "last_awake_ms": (w7 & 0xFFFF) * 10,
                      "max_awake_ms": ((w7 >> 16) & 0xFFFF) * 10}
