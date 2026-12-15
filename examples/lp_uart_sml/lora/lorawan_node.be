@@ -11,6 +11,14 @@
 #   /lorawan_keys.json   {"DevEUI":"<16 hex>","JoinEUI":"<16 hex>","AppKey":"<32 hex>"}, EUIs MSB first
 #   /lorawan_state.json  written by the node: DevNonce, session, FCntUp, radio overrides
 #
+# FCnt: by default the state file is written before every uplink. With an
+# `fcnt_ram` store (an object with get() -> int or nil and set(int) -> true
+# if stored; the battery flow keeps one word in LP RAM, which survives deep sleep) the file
+# only holds a ceiling: every FCnt below it may have been used. It is written
+# once per FCNT_BLOCK uplinks; when the RAM value is lost (power-on) the node
+# continues at the ceiling, i.e. FCnt jumps ahead by up to FCNT_BLOCK. A
+# network server accepts jumps ahead and drops lower counters.
+#
 # Commands:
 #   LwNode                 status (session keys only as sha256 prefixes)
 #   LwJoin                 forget the session and join again
@@ -31,6 +39,7 @@ class lorawan_node
                   "SyncWord": 52, "OutputPower": 2, "PreambleLength": 8, "CrcBytes": 2, "ImplicitHeader": 0}
   static JOIN_WAIT = 9000                    # ms: the bridge answers 5 s after the Join Request
   static BACKOFF = [30, 60, 120, 300, 600]   # s between join attempts
+  static FCNT_BLOCK = 32                     # uplinks per state file write with an fcnt_ram store
 
   var deveui, joineui, appkey                # bytes; EUIs in LoRaWAN byte order (LSB first)
   var st                                     # persistent state
@@ -39,6 +48,7 @@ class lorawan_node
   var next_tx                                # millis: duty cycle (10 %) allows the next TX
   var stats
   var on_join                                # function called after a join, or nil
+  var fcnt_ram                               # optional FCnt store that survives deep sleep (see above)
   var err
 
   def init()
@@ -296,6 +306,7 @@ class lorawan_node
     self.st["fcnt"] = 0
     self.st["joined"] = tasmota.rtc()["utc"]
     self.save()
+    if self.fcnt_ram != nil self.fcnt_ram.set(0) end
     self.joining = nil
     self.join_tries = 0
     self.stats["joins"] += 1
@@ -306,20 +317,43 @@ class lorawan_node
 
   # ---- uplinks
 
+  # FCnt of the next uplink. Without an fcnt_ram store: the file's value.
+  # With one: its value if it lies in the block below the file's ceiling,
+  # else the ceiling (the RAM value was lost or belongs to another session).
+  def fcnt_next()
+    var top = self.st.find("fcnt", 0)
+    if self.fcnt_ram == nil return top end
+    var r = self.fcnt_ram.get()
+    if r != nil && r <= top && r >= top - self.FCNT_BLOCK return r end
+    return top
+  end
+
+  # FCnt `fc` is about to be used: never reuse it, even after a restart
+  def fcnt_take(fc)
+    if self.fcnt_ram == nil || !self.fcnt_ram.set(fc + 1)
+      self.st["fcnt"] = fc + 1
+      self.save()
+      return
+    end
+    if fc >= self.st.find("fcnt", 0)
+      self.st["fcnt"] = fc + self.FCNT_BLOCK
+      self.save()
+    end
+  end
+
   # -> nil if sent, else the reason
   def uplink(fport, payload)
     if !self.joined() return "not joined" end
     if fport < 1 || fport > 223 return "bad port" end
     if self.tx_wait() > 0 return "duty cycle" end
     var da = self.st["devaddr"]
-    var fc = self.st["fcnt"]
+    var fc = self.fcnt_next()
     var key = bytes(self.st["appskey"])
     var m = bytes("40")
     m.add(da, 4) m.add(0, 1) m.add(fc & 0xFFFF, 2) m.add(fport, 1)
     m = m .. self.crypt(key, da, fc, 0, payload)
     m = m .. self.frame_mic(bytes(self.st["nwkskey"]), da, fc, 0, m)
-    self.st["fcnt"] = fc + 1
-    self.save()                                         # never reuse an FCnt, even after a restart
+    self.fcnt_take(fc)
     self.tx(m)
     log(f"LWN: uplink FCnt {fc}, port {fport}, {size(payload)} B, {self.airtime(size(m))} ms", 2)
     return nil
@@ -331,7 +365,8 @@ class lorawan_node
     if self.err != nil s["error"] = self.err end
     if self.joined()
       s["devaddr"] = f"{self.st['devaddr']:08X}"
-      s["fcnt"] = self.st["fcnt"]
+      s["fcnt"] = self.fcnt_next()
+      if self.fcnt_ram != nil s["fcnt_file"] = self.st.find("fcnt", 0) end
       s["joinnonce"] = self.st["joinnonce"]
       s["nwkskey_sha"] = self.hash8(bytes(self.st["nwkskey"]))
       s["appskey_sha"] = self.hash8(bytes(self.st["appskey"]))

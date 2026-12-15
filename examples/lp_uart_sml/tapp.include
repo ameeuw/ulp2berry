@@ -1,0 +1,5 @@
+# More files for the TAPP (see ulp2berry.js): the LoRaWAN node and the history
+# sender used by lp_uart_sml_battery.be. Keys, session and settings stay on
+# the file system (/lorawan_keys.json, /lorawan_state.json, /lp_uart_sml*.json).
+lora/lorawan_node.be
+lora/lp_uart_sml_lorawan.be

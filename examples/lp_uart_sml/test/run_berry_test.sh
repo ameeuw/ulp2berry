@@ -7,7 +7,7 @@
 set -e
 D=$(cd "$(dirname "$0")" && pwd)
 R=$(cd "$1" && pwd); shift
-[ $# -gt 0 ] || set -- "$D/berry/test_driver.be" "$D/berry/test_hist.be" "$D/berry/test_lora.be"
+[ $# -gt 0 ] || set -- "$D/berry/test_driver.be" "$D/berry/test_hist.be" "$D/berry/test_lora.be" "$D/berry/test_battery.be"
 fails=0
 for T in "$@"; do
 BERRY=${BERRY:-berry}
