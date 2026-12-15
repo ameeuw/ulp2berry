@@ -127,6 +127,7 @@ class lp_uart_sml_battery_class
   var deadline              # millis: end of join/tx
   var done_ms               # millis when the uplinks were out
   var sent                  # summary of this cycle's send
+  var send_utc              # when this wake looked for history to send
   var probe                 # global._lora_probe from preinit.be
   var anchor_ms             # millis of the last anchor update
   var last_s                # last every-second tick (millis / 1000)
@@ -463,6 +464,7 @@ class lp_uart_sml_battery_class
 
   def send_hist()
     global.lorawan.on_join = nil
+    self.send_utc = self.now()[0]
     var e = global.lw_hist.send_now()
     if e != nil self.sent["note"] = e end
     self.phase = "tx"
@@ -514,15 +516,22 @@ class lp_uart_sml_battery_class
   end
 
   # Seconds to sleep: until offset_s after the next multiple of period_s. The
-  # boundary this wake belongs to counts as done from offset_s / 2 after it
-  # (the LP core closes its interval a few s after the boundary at most); an
-  # earlier wake sleeps the rest. Stretched by the timer correction.
+  # last boundary is served if this wake looked for history at least
+  # offset_s / 2 after it (the LP core closes its interval a few s after the
+  # boundary at most) or sent a period after it. If not (the wake came early
+  # and the boundary passed during the hold), the sleep is short and the next
+  # wake sends. Stretched by the timer correction.
   def sleep_seconds()
     var P = self.cfg["period_s"]
     var O = self.cfg["offset_s"]
     var t = self.now()[0]
-    var since = t % P                              # s since the last boundary
-    var n = (since >= O / 2 ? P : 0) + O - since
+    var last_b = (t / P) * P
+    var served = t - last_b >= O / 2               # no send attempt (error, timeout): by the clock, never a short loop
+    if self.send_utc != nil
+      served = self.send_utc >= last_b + O / 2 ||
+               (self.send_utc >= last_b && self.sent != nil && self.sent.find("periods", 0) > 0)
+    end
+    var n = (served ? P : 0) + last_b + O - t
     if n < 3 n = 3 end
     n += (n * (self.corr_get() / 100)) / 10000
     return n

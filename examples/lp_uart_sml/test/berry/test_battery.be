@@ -137,8 +137,7 @@ os.remove(flag)
 gpio.regs[0x01] = 0x85
 ticks(b, 250)
 check(ULP.slept != nil && b.state == "sleeping", "flag removed: sleeps")
-var since = T0 % 3600
-var want = (since >= 7 ? 3600 : 0) + 15 - since
+var want = (T0 / 3600 + 1) * 3600 + 15 - T0   # a period was sent: the next boundary
 check(ULP.slept >= want - 1 && ULP.slept <= want, f"sleep {ULP.slept} s to the next hour + 15 s (expected {want})")
 check(gpio.regs[0x01] == 0x80 && gpio.log[-2] == [true, 1, 0x80] && gpio.log[-1] == [false, 1, 0x80], "radio: RegOpMode 0x80 written and read back by bit-bang")
 check(((b.sget(B.S_CYCLES) >> 24) & 0xFF) == 0x80 && (b.sget(B.S_CYCLES) & 0xFFFF) == 1, "LP RAM: cycle 1, opmode 0x80")
@@ -190,7 +189,11 @@ def wake_at(t, cause, hold)               # boot with the meter saying it is t (
   B.DEFAULTS["hold_s"] = 20
   tasmota.wifi_up = false
   tasmota.run_timers()
-  ticks(b, 250)                           # no WiFi: a hold ends at wifi_wait_s (20 s)
+  for i:1..25                             # no WiFi: a hold ends at wifi_wait_s (20 s); the meter runs on
+    if ULP.slept != nil break end
+    ticks(b, 11)
+    if ULP.slept == nil advance(1, 0) end
+  end
 end
 var hr = ((T0 + 2 * 3600) / 3600) * 3600  # an hour boundary
 b.corr_set(0)
@@ -198,11 +201,14 @@ wake_at(hr + 3600 - 21, 4, 0)             # meant for hr + 3600 + 15: 36 s early
 var c1 = b.corr_get()
 check(b.wake_err_ms < -35000 && b.wake_err_ms > -37500 && c1 > 9500 && c1 < 10500, f"timer wake {b.wake_err_ms} ms from the target: correction {c1} ppm")
 check(ULP.slept >= 34 && ULP.slept <= 37, f"before the boundary: sleeps the rest ({ULP.slept} s), no period skipped")
+wake_at(hr + 3600 - 12, 4, 20)            # early, and the boundary passes during the hold
+check(ULP.slept >= 3 && ULP.slept <= 8, f"boundary passed during the hold: short sleep ({ULP.slept} s), the next wake sends")
+b.corr_set(c1)
 wake_at(hr + 3600 + 15, 4, 20)
 check(ULP.slept >= 3610 && ULP.slept <= 3640, f"at the target: next sleep stretched to {ULP.slept} s")
 wake_at(hr + 2 * 3600 + 3, 6, 0)          # LP core wake right after the boundary
 check(b.corr_get() >= c1 - 300 && b.corr_get() <= c1 + 300, "LP wake: correction unchanged")
-check(ULP.slept >= 3 && ULP.slept <= 12, f"3 s after the boundary: short sleep to the offset ({ULP.slept} s)")
+check(ULP.slept >= 3600 && ULP.slept <= 3660, f"3 s after the boundary, period sent: sleeps to the next one ({ULP.slept} s)")
 tasmota.wifi_up = true
 
 # ---- flag file created during the hold stops the cycle
