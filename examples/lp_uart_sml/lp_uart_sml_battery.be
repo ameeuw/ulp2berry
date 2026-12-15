@@ -29,10 +29,16 @@
 # Time without NTP: while NTP is there (maintenance window) the offset between
 # UTC and the meter's seconds index is kept in LP RAM. After a wake:
 # UTC = secIndex of the last telegram + offset + its age by the LP timer.
-# Checked against the LP timer since the last wake (LP time calibration point
-# of lp_uart_sml.be); if they disagree or the meter is silent, the LP timer
-# is used. With `ntp_check` the clock is given back to NTP after the uplink
-# and the difference is logged (test with WiFi on).
+# Checked against the LP timer since the board went to sleep; if they disagree
+# or the meter is silent, the LP timer is used. With `ntp_check` the clock is
+# given back to NTP after the uplink and the difference is logged (test with
+# WiFi on).
+#
+# LP timer rate: the RC oscillator ran about 2 % faster while the HP core
+# slept than while it was awake (C6 test board). So the rate is measured over
+# each sleep: the driver's calibration point (H_CAL_UTC/H_CAL_LT) is set when
+# the board goes to sleep and read at the wake. That rate sets the LP core's
+# interval length for the next sleep and checks the secIndex time.
 #
 # Wake time: the deep-sleep timer runs on the RC oscillator and was about 1 %
 # fast on the test board (36 s per hour). Each timer wake compares the boot
@@ -44,7 +50,7 @@
 # (lp_uart_sml.be H_SCRATCH, needs a ring with at most 4 columns):
 #   0 magic  1 UTC - secIndex (s)  2 ... and ms (bits 0-9) | deep-sleep timer correction in ppm (signed, bits 10-31)
 #   3 UTC of that anchor
-#   4 LP time units per 1000 s  5 next LoRaWAN FCnt + 1 (0: none)
+#   4 LP time units per 1000 s, measured over the last sleep  5 next LoRaWAN FCnt + 1 (0: none)
 #   6 cycles (bits 0-15) | fast wakes left (16-23) | RegOpMode read back before the last sleep (24-31)
 #   7 awake time of the last cycle (bits 0-15) | longest (16-31), in 10 ms
 # With `log` one CSV line per cycle goes to /lp_uart_sml_battery.csv (columns: see
@@ -177,12 +183,15 @@ class lp_uart_sml_battery_class
     self.state = "cycle"
     self.no_hold = ((self.sget(self.S_CYCLES) >> 16) & 0xFF) > 0     # BatFlow {"fast":n}
     if t != nil
+      if t[3] == "sec" self.rate_measure(t) end
       self.set_time(t)
       if self.cause == 4 self.corr_update(t) end
     else
       self.ref_ntp()
     end
-    self.aligned = self.sml.hist_align(self.now()[0])
+    # the driver's rate for the moments it has no better one (not the nominal rate)
+    if self.sleep_rate() != nil self.sml.lt_rate = self.sleep_rate() end
+    self.aligned = self.sml.hist_align(self.now()[0], self.sleep_rate())
     self.later(def ()
       self.load_lora(false)
       self.send_start()
@@ -275,11 +284,15 @@ class lp_uart_sml_battery_class
   # Time
   #####################################################################
 
-  # LP time units per s: measured against the clock over the last cycle, else the driver's
-  def rate()
+  # LP time units per s while the HP core sleeps (measured over the last sleep), nil if not known yet
+  def sleep_rate()
     var r = self.s_valid() ? self.sget(self.S_RATE) : 0
-    if self.rate_ok(r) return r / 1000.0 end
-    return self.sml.lt_per_s()
+    return self.rate_ok(r) ? r / 1000.0 : nil
+  end
+
+  def rate()
+    var r = self.sleep_rate()
+    return r != nil ? r : self.sml.lt_per_s()
   end
 
   # stored rate (units per 1000 s) plausible: nominal / 2 .. nominal * 2
@@ -332,27 +345,25 @@ class lp_uart_sml_battery_class
     self.sset(self.S_OFF_S, off)
     self.sset(self.S_OFF_MS, x | (self.corr_get() << 10))
     self.sset(self.S_ANCHOR, n[0])
-    self.cal_update(n[0], false)
     self.anchor_ms = tasmota.millis()
     return true
   end
 
-  # LP timer rate over the time since the driver's calibration point; in a
-  # cycle the point moves along, so the next wake measures the last sleep
-  def cal_update(utc, rotate)
+  # Going to sleep: the calibration point is now, so the wake measures the sleep
+  def cal_mark()
+    var s = self.sml
+    s.hset(self.now()[0], s.H_CAL_UTC)
+    s.hset(s.lt_now(), s.H_CAL_LT)
+  end
+
+  # After a wake, t = the rebuilt time: LP timer rate over the sleep
+  def rate_measure(t)
     var s = self.sml
     var cu = s.hget(s.H_CAL_UTC)
     var cl = s.hget(s.H_CAL_LT)
-    var now = s.lt_now()
-    if cu < self.VALID_UTC || cl == 0 || utc - cu < 600 return end
-    var r = real(now - cl) / (utc - cu)
-    if r > s.LT_NOMINAL / 2 && r < s.LT_NOMINAL * 2
-      if self.s_init() self.sset(self.S_RATE, int(r * 1000 + 0.5)) end
-    end
-    if rotate && utc - cu >= 3000
-      s.hset(utc, s.H_CAL_UTC)
-      s.hset(now, s.H_CAL_LT)
-    end
+    if cu < self.VALID_UTC || cl == 0 || t[0] - cu < 120 return end
+    var r = real(s.lt_now() - cl) / (t[0] - cu)
+    if self.rate_ok(int(r * 1000)) self.sset(self.S_RATE, int(r * 1000 + 0.5)) end
   end
 
   # UTC from LP RAM: [s, ms, millis, source, telegram age ms] or nil
@@ -471,7 +482,6 @@ class lp_uart_sml_battery_class
 
   def tx_done()
     self.done_ms = tasmota.millis()
-    self.cal_update(self.now()[0], self.clock == "rebuilt")
     self.phase = "hold"
     var note = self.sent.find("note")
     note = note != nil ? ", " + note : ""
@@ -535,6 +545,7 @@ class lp_uart_sml_battery_class
     self.state = "sleeping"
     if self.cfg["log"] self.log_cycle(cycles, n) end
     log(f"BAT: cycle {cycles}, sleeping {n} s", 2)
+    self.cal_mark()
     var op = self.radio_sleep()
     self.sset(self.S_CYCLES, cycles | (fast << 16) | ((op & 0xFF) << 24))
     var a = tasmota.millis() / 10
@@ -641,7 +652,7 @@ class lp_uart_sml_battery_class
   def enter_cycle()
     self.ref_ntp()
     self.anchor_set()
-    self.aligned = self.sml.hist_align(self.t_ref[0])
+    self.aligned = self.sml.hist_align(self.t_ref[0], self.sleep_rate())
     global.lw_hist.set_auto(false)
     self.state = "cycle"
     self.no_hold = true

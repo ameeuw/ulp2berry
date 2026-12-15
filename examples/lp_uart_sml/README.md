@@ -214,6 +214,9 @@ LoRaWAN sender runs on its own schedule as without this file.
 - **LP RAM:** 8 words in the unused column slots 4 and 5 of the ring header, so the ring may have at most 4 columns.
 - With `log`, one CSV line per cycle goes to `/lp_uart_sml_battery.csv`:
   `utc,cause,cycle,awake_ms,done_ms,time_src,tel_age_ms,ntp_diff_ms,probe,periods,uplinks,fcnt0,note,sleep_s,wake_err_ms`.
+- **LP timer rate:** on the test board the RC oscillator behind the LP timer ran about 2 % faster while the HP core
+  slept (579 units/s against 568 awake; nominal 531). The flow measures the rate over each sleep and uses it for the LP
+  core's interval length; without that the 15-minute records would end up to a minute off the grid within an hour.
 - **Wake time:** the deep-sleep timer (RC oscillator) was about 1 % fast on the test board. Each timer wake measures
   how far from its target it booted and stretches the next sleeps (kept in LP RAM). A wake before the boundary sends
   nothing and sleeps the rest.

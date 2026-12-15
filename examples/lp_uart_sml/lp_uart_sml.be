@@ -917,10 +917,12 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
     # Keep the interval at hist_interval seconds as the rate estimate improves,
     # and its end on the UTC grid (multiples of the interval). Called once a
     # minute by hist_calibrate(); a caller that is only awake for a moment
-    # (lp_uart_sml_battery.be) calls it once per wake. -> true if the end was moved
-    def hist_align(utc)
+    # (lp_uart_sml_battery.be) calls it once per wake, with the LP timer rate
+    # it measured over the last sleep (the RC oscillator runs about 2 % faster
+    # while the HP core sleeps). -> true if the end was moved
+    def hist_align(utc, rate)
       if !self.hist_running() || utc < 1600000000 return false end
-      var rate = self.lt_per_s()
+      if rate == nil rate = self.lt_per_s() end
       var want = int(self.hist_interval * rate + 0.5)
       var cur = self.hget(self.H_IV_LT)
       if want > 0 && (want - cur > cur / 500 || cur - want > cur / 500)
