@@ -48,7 +48,9 @@ To build the image yourself: `docker build -t ulp2berry .` (ESP-IDF version: `--
 - `-r`: read the Berry template files (`*.be`) from the project directory
 - `-w`: write the rendered Berry files to `build/berry` in the project directory
 - `-v`: verbose output
-- `-t`: pack the rendered files (run `-r -w` first) as a Tasmota app `build/berry/<project>-<target>-<arch>.tapp`
+- `-t`: pack the rendered files (run `-r -w` first) as a Tasmota app `build/berry/<project>-<target>-<arch>.tapp`:
+  every `<project>*.be`, `ulp2berry.be` and the files listed in an optional `tapp.include`
+  (paths relative to the project, one per line; they are rendered by `-r -w` too)
 
 To get closest to the script from the Tasmota docs, use just `-v`:
 

@@ -225,6 +225,23 @@ class ULPProcessor {
   }
 }
 
+// Optional `tapp.include` in the project directory: more Berry files for the
+// TAPP, one path per line relative to the project (e.g. lora/lorawan_node.be),
+// `#` starts a comment. -r renders them next to the others (flat, by file
+// name) and -t packs them even though their names don't start with the
+// project name.
+function readTappInclude(directoryPath) {
+  const listPath = path.join(directoryPath, "tapp.include");
+  if (!fs.existsSync(listPath)) {
+    return [];
+  }
+  return fs
+    .readFileSync(listPath, "utf8")
+    .split(/\r\n|\n/)
+    .map((line) => line.replace(/#.*$/, "").trim())
+    .filter((line) => line.length > 0);
+}
+
 class BerryGenerator {
   constructor(projectName) {
     this.projectName = projectName;
@@ -269,11 +286,23 @@ class TAppBuilder {
     try {
       // Read relevant Berry files (starting with the project name)
 
+      const extraFiles = readTappInclude(directoryPath).map((file) =>
+        path.basename(file)
+      );
+      const missing = extraFiles.filter(
+        (file) => !fs.existsSync(path.join(buildPath, file))
+      );
+      if (missing.length > 0) {
+        throw new Error(
+          `tapp.include: not rendered (run -r -w first): ${missing.join(", ")}`
+        );
+      }
       const files = fs.readdirSync(buildPath);
       const berryFiles = files.filter(
         (file) =>
           (file.startsWith(this.projectName) && file.endsWith(".be")) ||
-          file.includes("ulp2berry")
+          file.includes("ulp2berry") ||
+          extraFiles.includes(file)
       );
 
       console.log(
@@ -321,6 +350,10 @@ class TAppBuilder {
         buildPath,
         `${this.projectName}-${payload.buildTarget}-${payload.ulpArch}.tapp`
       );
+      // zip adds to an existing archive: start from scratch
+      if (fs.existsSync(tappFile)) {
+        fs.rmSync(tappFile);
+      }
       execSync(`zip -0 -j "${tappFile}" "${tappPath}"/*`);
     } catch (error) {
       throw new Error(
@@ -423,6 +456,14 @@ class App {
       const content = fs.readFileSync(path.join(directoryPath, file), "utf8");
       berryTemplates.push({
         name: file,
+        content,
+      });
+    });
+
+    readTappInclude(directoryPath).forEach((file) => {
+      const content = fs.readFileSync(path.join(directoryPath, file), "utf8");
+      berryTemplates.push({
+        name: path.basename(file),
         content,
       });
     });

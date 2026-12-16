@@ -8,6 +8,8 @@
 # of the sent periods; the rest stays for the next run.
 # Load after the demo: Br load("/lp_uart_sml.autoexec.be") then
 #                      Br load("/lp_uart_sml_lorawan.be")
+# The battery flow (lp_uart_sml_battery.be) loads it with global.lw_auto =
+# false: then nothing is scheduled and it joins and sends by itself.
 #
 # Commands:
 #   LwHist                                       status
@@ -26,19 +28,36 @@ class lp_uart_sml_lorawan
   var run_info                               # {"next_seq", "periods", "t0", "records"}
   var last                                   # summary of the last run
   var runs
+  var auto                                   # join and send on the schedule (default)
+  var dir                                    # where the .be files are (tapp or "/")
 
-  def init(node)
+  def init(node, auto)
+    self.dir = size(tasmota.wd) ? tasmota.wd : "/"
     self.node = node
     self.queue = []
     self.runs = 0
-    node.on_join = def () self.schedule(20000) end
-    if node.err != nil return end
-    if !node.joined()
-      node.join()
+    self.auto = false
+    if auto self.set_auto(true) end
+  end
+
+  # true: join if needed and send every `interval` minutes; false: the caller does both
+  def set_auto(on)
+    self.auto = on ? true : false
+    tasmota.remove_timer("lw_hist")
+    if !self.auto
+      self.node.on_join = nil
+      return
+    end
+    self.node.on_join = def () self.schedule(20000) end
+    if self.node.err != nil return end
+    if !self.node.joined()
+      self.node.join()
     else
       self.schedule(30000)
     end
   end
+
+  def busy() return size(self.queue) > 0 end
 
   def stop()
     tasmota.remove_timer("lw_hist")
@@ -60,6 +79,7 @@ class lp_uart_sml_lorawan
   end
 
   def run()
+    if !self.auto return end
     self.schedule(self.cfg()["interval"] * 60000)
     var e = self.send_now()
     if e != nil log(f"LWH: {e}", 3) end
@@ -82,7 +102,7 @@ class lp_uart_sml_lorawan
     if !sml.hist_running() return "history not running" end
     var c = self.cfg()
     var r = sml.hist_read(nil)
-    var L = compile((size(tasmota.wd) ? tasmota.wd : "/") + "lp_uart_sml_lora.be", "file")()
+    var L = compile(self.dir + "lp_uart_sml_lora.be", "file")()
     var e = L.encode(r, {"period": c["period"], "max": c["max"]})
     self.runs += 1
     var utc = tasmota.rtc()["utc"]
@@ -105,7 +125,7 @@ class lp_uart_sml_lorawan
     end
     self.queue = e["payloads"].copy()
     self.run_info = {"next_seq": next_seq, "periods": e["periods"], "t0": e["t0"], "records": size(r["recs"]),
-                     "uplinks": size(e["payloads"]), "fcnt0": self.node.st["fcnt"]}
+                     "uplinks": size(e["payloads"]), "fcnt0": self.node.fcnt_next()}
     self.drain()
     return nil
   end
@@ -136,7 +156,7 @@ class lp_uart_sml_lorawan
   end
 
   def status()
-    var s = {"cfg": self.cfg(), "joined": self.node.joined(), "runs": self.runs, "queued": size(self.queue), "last": self.last}
+    var s = {"cfg": self.cfg(), "joined": self.node.joined(), "runs": self.runs, "queued": size(self.queue), "last": self.last, "auto": self.auto}
     var sml = self.sml()
     if sml != nil && sml.hist_running() s["unread"] = sml.hist_unread()[1] end
     return s
@@ -146,7 +166,7 @@ end
 if global.contains("lw_hist") && global.lw_hist != nil global.lw_hist.stop() end
 if global.contains("lorawan") && global.lorawan != nil global.lorawan.stop() end
 var lw_node = compile((size(tasmota.wd) ? tasmota.wd : "/") + "lorawan_node.be", "file")()
-global.lw_hist = lp_uart_sml_lorawan(lw_node)
+global.lw_hist = lp_uart_sml_lorawan(lw_node, !global.contains("lw_auto") || global.lw_auto)
 
 tasmota.add_cmd("LwHist", def (cmd, idx, payload, payload_json)
   var h = global.lw_hist
@@ -161,7 +181,7 @@ tasmota.add_cmd("LwHist", def (cmd, idx, payload, payload_json)
     end
     h.node.st["hist"] = o
     h.node.save()
-    h.schedule(h.cfg()["interval"] * 60000)
+    if h.auto h.schedule(h.cfg()["interval"] * 60000) end
   end
   tasmota.resp_cmnd(json.dump({"LwHist": h.status()}))
 end)

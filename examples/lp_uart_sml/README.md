@@ -176,6 +176,51 @@ Decoded (TTN):
    "1.8.0":{"d":36,"v":523804},"2.8.0":{"d":0,"v":95324},"16.7.0":{"mean":36,"min":20,"max":56}}, ...]}
 ```
 
+### Sending them: LoRaWAN node on Tasmota's LoRa driver
+
+With an SX127x on the board (`USE_SPI_LORA`, `LoRaOption6`, `USE_BERRY_CRYPTO_AES_CBC`), `lora/lorawan_node.be`
+is an OTAA class A end device and `lora/lp_uart_sml_lorawan.be` sends the unread complete periods on FPort 10
+(`LwNode`, `LwJoin`, `LwUplink`, `LwRadio`, `LwHist`, `LwHistSend`; see the file headers). Keys, session and
+settings stay in `/lorawan_keys.json` and `/lorawan_state.json`. `lora/LwDecoLpSml.be` is the decoder for a
+Tasmota LoRaWAN bridge.
+
+## Battery flow: `lp_uart_sml_battery.be`
+
+The HP core sleeps while the LP core records; each wake sends the history and goes back to deep sleep. The file
+is optional: the autoexec imports it if it is there.
+
+| Boot | What happens |
+|---|---|
+| Deep-sleep wake (timer or LP core at `wake` % fill; `tasmota.wakeup_cause()` 4 or 6) | attach, set the clock from LP RAM, send the unread complete periods (join only without a session), radio sleep, `ULP.sleep()` until `offset_s` after the next multiple of `period_s` |
+| Anything else (power-on, `Restart`, exception) | stay awake with WiFi for `maint_s` (default 300 s), then enter the cycle |
+
+It does **not** sleep while the flag file `/stay_awake` exists, the LP core is not confirmed running, there is no
+time anchor yet (needs NTP once), or after any error in the flow: then the board stays up with WiFi and the
+LoRaWAN sender runs on its own schedule as without this file.
+
+- **Stop the cycle:** `BatStay 1` (creates the flag file) while the board is awake. After a deep-sleep wake it stays
+  up for `hold_s` (default 20) after WiFi connected, so one request at the wake time is enough; a power cycle always
+  gives the maintenance window. **Resume:** `BatStay 0`.
+- `BatFlow` shows the state; `BatFlow {"hold_s":0,"ntp_check":false,"log":false}` are the settings for real battery
+  use (saved in `/lp_uart_sml_battery.json`); `BatSleep` ends the maintenance window.
+- **Time without NTP:** while NTP is there, UTC − the meter's secIndex is kept in LP RAM. After a wake the clock is
+  that offset + the last telegram's secIndex + its age, checked against the LP timer; `Time <epoch>` sets it.
+  With `ntp_check` the clock goes back to NTP after the uplink and the difference is logged.
+- **Radio:** Tasmota's LoRa driver has no sleep command. RegOpMode is set to sleep by bit-banged SPI on the
+  driver's pins right before `ULP.sleep()`; the driver resets and configures the chip at the next boot.
+  `lora/extra/preinit.be` (copy to `/preinit.be`) reads RegOpMode before that, to check that the radio stayed in sleep.
+- **Flash writes:** the FCnt lives in LP RAM, `/lorawan_state.json` is written once per 32 uplinks (after a power
+  loss FCnt jumps ahead by up to 32). Tasmota saves its settings once per boot that lasts 10 s or longer (boot count).
+- **LP RAM:** 8 words in the unused column slots 4 and 5 of the ring header, so the ring may have at most 4 columns.
+- With `log`, one CSV line per cycle goes to `/lp_uart_sml_battery.csv`:
+  `utc,cause,cycle,awake_ms,done_ms,time_src,tel_age_ms,ntp_diff_ms,probe,periods,uplinks,fcnt0,note,sleep_s,wake_err_ms`.
+- **LP timer rate:** on the test board the RC oscillator behind the LP timer ran about 2 % faster while the HP core
+  slept (579 units/s against 568 awake; nominal 531). The flow measures the rate over each sleep and uses it for the LP
+  core's interval length; without that the 15-minute records would end up to a minute off the grid within an hour.
+- **Wake time:** the deep-sleep timer (RC oscillator) was about 1 % fast on the test board. Each timer wake measures
+  how far from its target it booted and stretches the next sleeps (kept in LP RAM). A wake before the boundary sends
+  nothing and sleeps the rest.
+
 ## Web UI: `/lp_uart_sml` (Configuration -> LP UART SML)
 
 - **OBIS table**: code (`1-0:1.8.0*255`, `1.8.0` or hex `0100010800ff`; the other form is shown below the field),
@@ -255,6 +300,9 @@ which leaves ~350 B. `HIST_DATA_BYTES` sets the ring size.
   encodes 22 h of records written by `main.c` (`run_host_test.sh -D day.bin`: a telegram a minute, a 2 h gap) hourly
   and daily at 51 and 222 B; the TTN decoder decodes them and every period is compared with aggregates computed
   independently from the drained JSON.
+- `test/berry/test_battery.be` (run by `run_berry_test.sh`): the battery flow against mocks (wake cause, timers, NTP in ms,
+  an SX127x on bit-banged SPI, a stub sender): time anchor and rebuilt time, LP timer fallback, maintenance window, flag
+  file, hold, sleep length, errors leave the board awake, and the FCnt store with the real `lorawan_node.be`.
 - `test/make_as2020_dummy.py capture.hex…` makes such test telegrams from real captures without the meter's identity.
 
 ## Build
@@ -262,3 +310,9 @@ which leaves ~350 B. `HIST_DATA_BYTES` sets the ring size.
 Build the LP binary with ESP-IDF v5.5 (`idf.py set-target esp32c6 && idf.py build`, or the repo's Docker image),
 then render the Berry files with `ulp2berry -r -w`. Copy all `lp_uart_sml*.be` and `ulp2berry.be` to the file system.
 Load the result manually first (`br load("/lp_uart_sml.autoexec.be")`); only rename it to `autoexec.be` once it has run cleanly.
+
+Or pack everything as one Tasmota app: `ulp2berry -t` after `-r -w` writes `build/berry/lp_uart_sml-esp32c6-lp_core.tapp`
+(the rendered files plus those listed in `tapp.include`, here the LoRaWAN node and sender; the autoexec template becomes
+its `autoexec.be`). Upload it to the file system root and remove loose copies of the same files, which would be
+imported first. A `.tapp` in the root runs at every boot, so create `/stay_awake` before the first boot with the
+battery flow and check that it comes up.

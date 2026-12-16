@@ -99,6 +99,10 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
     static H_FLAGS = 8  static H_WAKES = 9  static H_READ = 10  static H_CMD = 11
     static H_IV_LT = 12  static H_FIRST = 13  static H_WAKE_AT = 14  static H_CAL_UTC = 15
     static H_CAL_LT = 16  static H_IV_S = 17  static H_COLS = 18  static H_DATA = 42
+    # The LP core only writes the column slots the ring uses. With up to 4
+    # columns, the last two slots (8 words) are free: lp_uart_sml_battery.be
+    # keeps its state there (time anchor, FCnt, counters), see that file.
+    static H_SCRATCH = 34  static H_SCRATCH_WORDS = 8  static H_SCRATCH_MAX_COLS = 4
     static HIST_COLS = 6  static HIST_COL_WORDS = 4  static HIST_REC_HDR = 6
     static HIST_MODES = ["auto", "off", "counter", "profile"]   # obis_hist_mode values
     static LT_NOMINAL = 531.25          # LP time units/s: 136 kHz RC_SLOW / 256 (C6)
@@ -907,28 +911,37 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
         self.hset(utc, self.H_CAL_UTC)
         self.hset(self.lt_now(), self.H_CAL_LT)
       end
-      # keep the interval at hist_interval seconds as the rate estimate improves,
-      # and its end on the UTC grid (multiples of the interval)
-      if self.hist_running() && (utc % 60) == 0
-        var rate = self.lt_per_s()
-        var want = int(self.hist_interval * rate + 0.5)
-        var cur = self.hget(self.H_IV_LT)
-        if want > 0 && (want - cur > cur / 500 || cur - want > cur / 500)
-          self.hset(want, self.H_IV_LT)
-        end
-        var iv = self.hget(self.H_IV_S)
-        var now = self.lt_now()
-        if iv > 0 && self.hget(self.H_FIRST) == 0
-          var nx = utc + int((self.hget(self.H_NEXT) - now) / rate + 0.5)    # next end, UTC
-          var target = ((nx + iv / 2) / iv) * iv
-          if target - utc > iv target = ((utc + 3 + iv - 1) / iv) * iv end   # too far out: the next grid point
-          var err = nx - target
-          if (err >= 2 || err <= -2) && target - utc >= 3
-            self.hset(now + int((target - utc) * rate + 0.5), self.H_FIRST)
-            self.hist_aligns = self.hist_aligns == nil ? 1 : self.hist_aligns + 1
-          end
+      if (utc % 60) == 0 self.hist_align(utc) end
+    end
+
+    # Keep the interval at hist_interval seconds as the rate estimate improves,
+    # and its end on the UTC grid (multiples of the interval). Called once a
+    # minute by hist_calibrate(); a caller that is only awake for a moment
+    # (lp_uart_sml_battery.be) calls it once per wake, with the LP timer rate
+    # it measured over the last sleep (the RC oscillator runs about 2 % faster
+    # while the HP core sleeps). -> true if the end was moved
+    def hist_align(utc, rate)
+      if !self.hist_running() || utc < 1600000000 return false end
+      if rate == nil rate = self.lt_per_s() end
+      var want = int(self.hist_interval * rate + 0.5)
+      var cur = self.hget(self.H_IV_LT)
+      if want > 0 && (want - cur > cur / 500 || cur - want > cur / 500)
+        self.hset(want, self.H_IV_LT)
+      end
+      var iv = self.hget(self.H_IV_S)
+      var now = self.lt_now()
+      if iv > 0 && self.hget(self.H_FIRST) == 0
+        var nx = utc + int((self.hget(self.H_NEXT) - now) / rate + 0.5)    # next end, UTC
+        var target = ((nx + iv / 2) / iv) * iv
+        if target - utc > iv target = ((utc + 3 + iv - 1) / iv) * iv end   # too far out: the next grid point
+        var err = nx - target
+        if (err >= 2 || err <= -2) && target - utc >= 3
+          self.hset(now + int((target - utc) * rate + 0.5), self.H_FIRST)
+          self.hist_aligns = self.hist_aligns == nil ? 1 : self.hist_aligns + 1
+          return true
         end
       end
+      return false
     end
 
     # (Re)start the ring with the current table and modes. Unread records are lost.
