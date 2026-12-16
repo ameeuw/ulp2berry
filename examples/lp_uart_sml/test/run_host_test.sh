@@ -4,7 +4,7 @@
 set -e
 D=$(cd "$(dirname "$0")" && pwd)
 OUT=${TMPDIR:-/tmp}/lp_uart_sml_host_test
-cc -std=c11 -Wall -Wextra -Wno-unused-function -O1 -g -fsanitize=address,undefined \
+cc -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Wno-unused-function -O1 -g -fsanitize=address,undefined \
   -I"$D/stub" -I"$D/../main/lp_core/lib" \
   -o "$OUT" "$D/host_test.c" "$D/../main/lp_core/lib/sml.c"
 "$OUT" "$D/telegrams" "$@"
