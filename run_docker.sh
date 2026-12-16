@@ -1,5 +1,8 @@
 #!/bin/sh
 
+# Image to run; override with ULP2BERRY_IMAGE (e.g. a local build: ULP2BERRY_IMAGE=ulp2berry)
+IMAGE=${ULP2BERRY_IMAGE:-ghcr.io/ameeuw/ulp2berry}
+
 # Default project directory is current directory
 PROJECT_DIR=$PWD
 NAME=""
@@ -11,8 +14,8 @@ while getopts ":hp:n:" opt; do
       echo "Usage: $0 [-h] [-p project_dir] [-n name]"
       echo "Options:"
       echo "  -h            Show this help message"
-      echo "  -d directory  Set project directory (default: current directory)"
-      echo "  -n name       Set container name (default: top directory name)"
+      echo "  -p directory  Set project directory (default: current directory)"
+      echo "  -n name       Set project name (default: top directory name)"
       exit 0
       ;;
     p)
@@ -43,11 +46,12 @@ if [ -z "$NAME" ]; then
 fi
 
 echo "Project directory: $PROJECT_DIR"
-echo "Container name: $NAME"
+echo "Project name: $NAME"
+echo "Image: $IMAGE"
 docker run -it --rm \
--v $PROJECT_DIR:/project \
+-v "$PROJECT_DIR":/project \
 -w /project \
--u $UID \
+-u "$(id -u)" \
 -e HOME=/tmp \
--e PROJECT_NAME=$NAME \
-ameeuw/ulp2berry
+-e PROJECT_NAME="$NAME" \
+"$IMAGE"

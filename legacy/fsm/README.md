@@ -1,4 +1,7 @@
-Tasmota Berry ULP
+Tasmota Berry ULP (legacy ULP-FSM flow)
+
+This is the older MicroPython-based way to assemble ULP-FSM programs for Tasmota. It is independent of `ulp2berry`
+(see the README at the top of the repository) and kept for reference.
 
 
 ### Install micropython and ulp environment
@@ -84,5 +87,5 @@ ameeuw/ulp \
 micropython assemble.py ulp_pulse
 ```
 
-From the `ulp` directory we run the docker image `ameeuw/ulp` and mount the `assemble.py` script on the root level, we mount the project directory for ulp_pulse (from `examples/ulp_pulse`) as `ulp_pulse` (project_name) on the root level, and finally mount the `dist` directory on the root level.
+From this directory (`legacy/fsm`) we run the docker image `ameeuw/ulp` and mount the `assemble.py` script on the root level, we mount the project directory for ulp_pulse (from `examples/ulp_pulse`) as `ulp_pulse` (project_name) on the root level, and finally mount the `dist` directory on the root level.
 We then run the mounted `assemble.py` script using the `micropython` in the docker image and provide the project_name `ulp_pulse` to build the final output file.

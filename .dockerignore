@@ -1,0 +1,6 @@
+# The image only needs ulp2berry.js, package*.json and templates/
+*
+!ulp2berry.js
+!package.json
+!package-lock.json
+!templates
