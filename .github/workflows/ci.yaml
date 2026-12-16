@@ -112,7 +112,7 @@ jobs:
           git init -q "$RUNNER_TEMP/tasmota"
           cd "$RUNNER_TEMP/tasmota"
           git remote add origin https://github.com/arendst/Tasmota.git
-          git sparse-checkout set lib/libesp32/berry lib/libesp32/berry_mapping lib/libesp32/berry_int64 lib/libesp32/re1.5
+          git sparse-checkout set lib/libesp32/berry lib/libesp32/berry_mapping lib/libesp32/berry_int64 lib/libesp32/berry_custom lib/libesp32/re1.5
           git fetch -q --depth 1 --filter=blob:none origin "$TASMOTA_REF"
           git checkout -q FETCH_HEAD
           make -C lib/libesp32/berry -j"$(nproc)"
