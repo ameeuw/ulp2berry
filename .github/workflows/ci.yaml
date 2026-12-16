@@ -1,0 +1,131 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  image:
+    name: Docker image (build, push to GHCR except on pull requests)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # The ESP-IDF base image is about 12 GB unpacked per platform
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Image tags and labels
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=sha
+          labels: |
+            org.opencontainers.image.title=ulp2berry
+            org.opencontainers.image.description=ESP-IDF with ulp2berry: build ULP / LP core programs and render them as Berry code or a .tapp for Tasmota
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ github.event_name != 'pull_request' && steps.meta.outputs.annotations || '' }}
+
+      - name: Image digest
+        run: echo "${{ steps.build.outputs.digest }}"
+
+  test:
+    name: Host tests and lp_uart_sml end to end
+    runs-on: ubuntu-latest
+    env:
+      # arendst/Tasmota commit the native Berry interpreter is built from
+      TASMOTA_REF: ea7d291489ab280fc084cbe056b8348159525535
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: LP core parser host test (C, ASan/UBSan)
+        run: examples/lp_uart_sml/test/run_host_test.sh
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Build the image
+        run: docker build -t ulp2berry:ci .
+
+      - name: Build lp_uart_sml (ESP32-C6 LP core), render the Berry files, pack the .tapp
+        run: |
+          docker run --rm -v "$PWD/examples/lp_uart_sml":/project -w /project -u "$(id -u)" -e HOME=/tmp \
+            -e PROJECT_NAME=lp_uart_sml ulp2berry:ci \
+            bash -c 'idf.py set-target esp32c6 && idf.py build && node /opt/ulp2berry.js /project -r -w && node /opt/ulp2berry.js /project -t'
+          ls -l examples/lp_uart_sml/build/berry
+          test -s examples/lp_uart_sml/build/berry/lp_uart_sml-esp32c6-lp_core.tapp
+          unzip -l examples/lp_uart_sml/build/berry/lp_uart_sml-esp32c6-lp_core.tapp
+
+      - name: Build a native Berry interpreter (Tasmota's Berry)
+        run: |
+          git init -q "$RUNNER_TEMP/tasmota"
+          cd "$RUNNER_TEMP/tasmota"
+          git remote add origin https://github.com/arendst/Tasmota.git
+          git sparse-checkout set lib/libesp32/berry lib/libesp32/berry_mapping lib/libesp32/berry_int64 lib/libesp32/re1.5
+          git fetch -q --depth 1 --filter=blob:none origin "$TASMOTA_REF"
+          git checkout -q FETCH_HEAD
+          make -C lib/libesp32/berry -j"$(nproc)"
+          echo "BERRY=$PWD/lib/libesp32/berry/berry" >> "$GITHUB_ENV"
+
+      - name: Berry tests of the rendered driver
+        run: examples/lp_uart_sml/test/run_berry_test.sh examples/lp_uart_sml/build/berry
+
+      - name: Upload the rendered files and the .tapp
+        uses: actions/upload-artifact@v7
+        with:
+          name: lp_uart_sml-esp32c6-lp_core
+          path: |
+            examples/lp_uart_sml/build/berry/*.be
+            examples/lp_uart_sml/build/berry/*.tapp
+          if-no-files-found: error
