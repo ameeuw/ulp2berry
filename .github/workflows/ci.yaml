@@ -121,6 +121,9 @@ jobs:
       - name: Berry tests of the rendered driver
         run: examples/lp_uart_sml/test/run_berry_test.sh examples/lp_uart_sml/build/berry
 
+      - name: Berry test of the LoRaWAN sender against a mocked lorawan.tapp API
+        run: examples/lp_uart_sml/test/run_lorawan_test.sh
+
       - name: Upload the rendered files and the .tapp
         uses: actions/upload-artifact@v7
         with:
