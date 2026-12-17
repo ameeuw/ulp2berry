@@ -1,57 +1,88 @@
 # LP UART SML history as LoRaWAN uplinks
 #
-# Loads lorawan_node.be (from tasmota.wd or /), joins if there is no session,
-# then every `interval` minutes encodes the unread history records with
+# Every `interval` minutes encodes the unread history records with
 # lp_uart_sml_lora.be (format 1, hourly or daily periods, only complete ones)
-# and sends them as unconfirmed uplinks on FPort 10, spaced by the 10 % duty
-# cycle. After the last payload the ring's read index moves past the records
-# of the sent periods; the rest stays for the next run.
+# and sends them as unconfirmed uplinks on FPort 10, one after the other.
+# After the last payload the ring's read index moves past the records of the
+# sent periods; the rest stays for the next run.
+#
+# The LoRaWAN node is the LoRaWAN app `lorawan.tapp` from ameeuw/tasmota-extras
+# (apps/lorawan): it owns the radio, the keys (/lorawan_keys.json), the session
+# (/lorawan_state.json), joins and the duty cycle; this file only uses its API
+# (global.lorawan, api 1). The app is looked up each time it is used (Tasmota
+# loads the .tapp files in directory order, so it may load after this file),
+# and a send while it is not joined makes it join (the run is tried again at
+# the next interval, or with LwHistSend).
 # Load after the demo: Br load("/lp_uart_sml.autoexec.be") then
 #                      Br load("/lp_uart_sml_lorawan.be")
 #
 # Commands:
 #   LwHist                                       status
-#   LwHist {"interval":60,"period":3600,"max":51}  settings (saved in /lorawan_state.json)
+#   LwHist {"interval":60,"period":3600,"max":51}  settings (saved in /lp_uart_sml_lorawan.json)
 #   LwHistSend                                   send now (the schedule stays)
 
 import strict
 import global
 import json
+import introspect
 
 class lp_uart_sml_lorawan
   static FPORT = 10
+  static MIN_API = 1
+  static CFG = "/lp_uart_sml_lorawan.json"
   static DEFAULTS = {"interval": 60, "period": 3600, "max": 51}
-  var node
+  var app                                    # the LoRaWAN app our handler is registered with
+  var cb
   var queue                                  # payloads still to send in this run
-  var run_info                               # {"next_seq", "periods", "t0", "records"}
+  var run_info                               # {"next_seq", "periods", "t0", "records", ...}
   var last                                   # summary of the last run
   var runs
+  var hist                                   # saved settings
 
-  def init(node)
-    self.node = node
+  def init()
     self.queue = []
     self.runs = 0
-    node.on_join = def () self.schedule(20000) end
-    if node.err != nil return end
-    if !node.joined()
-      node.join()
-    else
-      self.schedule(30000)
+    self.hist = {}
+    try
+      var f = open(self.CFG, "r")
+      var o = json.load(f.read())
+      f.close()
+      if isinstance(o, map) self.hist = o end
+    except ..
     end
+    self.cb = def (ev, info) self.on_event(ev, info) end
+    self.schedule(30000)
   end
 
   def stop()
     tasmota.remove_timer("lw_hist")
-    tasmota.remove_timer("lw_hist_q")
-    self.node.on_join = nil
+    if self.app != nil self.app.remove_handler(self.cb) end
+  end
+
+  # the LoRaWAN app, or nil (not installed / older than API 1); registers the event handler with it
+  def lw()
+    var a = global.contains("lorawan") ? global.lorawan : nil
+    if a == nil || type(introspect.get(a, "api")) != "int" || a.api < self.MIN_API return nil end
+    if a != self.app
+      if self.app != nil self.app.remove_handler(self.cb) end
+      self.app = a
+      self.queue = []
+      a.on_event(self.cb)
+    end
+    return a
   end
 
   def cfg()
     var c = {}
     for k:self.DEFAULTS.keys() c[k] = self.DEFAULTS[k] end
-    var o = self.node.st.find("hist", {})
-    for k:o.keys() c[k] = o[k] end
+    for k:self.hist.keys() c[k] = self.hist[k] end
     return c
+  end
+
+  def save_cfg()
+    var f = open(self.CFG, "w")
+    f.write(json.dump(self.hist))
+    f.close()
   end
 
   def schedule(ms)
@@ -70,13 +101,11 @@ class lp_uart_sml_lorawan
     return global.lp_uart_sml.lp_uart_sml
   end
 
-  # -> nil when payloads were queued, else the reason
+  # -> nil when the payloads were handed to the LoRaWAN app, else the reason
   def send_now()
     if size(self.queue) > 0 return "busy" end
-    if !self.node.joined()
-      self.node.join()
-      return "not joined"
-    end
+    var a = self.lw()
+    if a == nil return "LoRaWAN app (lorawan.tapp) not installed or older than API 1" end
     var sml = self.sml()
     if sml == nil return "lp_uart_sml not loaded" end
     if !sml.hist_running() return "history not running" end
@@ -105,38 +134,49 @@ class lp_uart_sml_lorawan
     end
     self.queue = e["payloads"].copy()
     self.run_info = {"next_seq": next_seq, "periods": e["periods"], "t0": e["t0"], "records": size(r["recs"]),
-                     "uplinks": size(e["payloads"]), "fcnt0": self.node.st["fcnt"]}
-    self.drain()
-    return nil
+                     "uplinks": size(e["payloads"]), "fcnt0": a.status().find("fcnt")}
+    return self.next()
   end
 
-  def drain()
-    if size(self.queue) == 0 return end
-    var w = self.node.tx_wait()
-    if w == 0
-      var err = self.node.uplink(self.FPORT, self.queue[0])
-      if err == nil
-        self.queue.remove(0)
-      elif err != "duty cycle"
-        self.last = {"utc": tasmota.rtc()["utc"], "err": err, "unsent": size(self.queue)}
-        self.queue = []
-        return
+  # hand the next payload to the LoRaWAN app (it keeps one frame per FPort, so one at a time;
+  # the next follows the "sent" event). A refusal ends the run; the read index stays.
+  def next()
+    var a = self.lw()
+    var e = a != nil ? a.send(self.FPORT, self.queue[0]) : "LoRaWAN app not installed"
+    if e != nil
+      if e == "not joined" e = "not joined (the LoRaWAN app joins now)" end
+      self.fail(e)
+    end
+    return e
+  end
+
+  def fail(e)
+    self.last = {"utc": tasmota.rtc()["utc"], "err": e, "unsent": size(self.queue)}
+    self.queue = []
+  end
+
+  def on_event(ev, info)
+    if info.find("fport") != self.FPORT || size(self.queue) == 0 return end
+    if ev == "sent"
+      self.queue.remove(0)
+      if size(self.queue) > 0
+        self.next()
+      else
+        var sml = self.sml()
+        if sml != nil sml.hset(self.run_info["next_seq"], sml.H_READ) end
+        self.last = self.run_info
+        self.last["utc"] = tasmota.rtc()["utc"]
+        log(f"LWH: sent {self.last['periods']} period(s) in {self.last['uplinks']} uplink(s), read index {self.last['next_seq']}", 2)
       end
+    elif ev == "send failed"
+      self.fail(info.find("reason"))
     end
-    if size(self.queue) == 0
-      var sml = self.sml()
-      if sml != nil sml.hset(self.run_info["next_seq"], sml.H_READ) end
-      self.last = self.run_info
-      self.last["utc"] = tasmota.rtc()["utc"]
-      log(f"LWH: sent {self.last['periods']} period(s) in {self.last['uplinks']} uplink(s), read index {self.last['next_seq']}", 2)
-      return
-    end
-    w = self.node.tx_wait()
-    tasmota.set_timer((w > 2000 ? w : 2000) + 200, def () self.drain() end, "lw_hist_q")
   end
 
   def status()
-    var s = {"cfg": self.cfg(), "joined": self.node.joined(), "runs": self.runs, "queued": size(self.queue), "last": self.last}
+    var a = self.lw()
+    var s = {"cfg": self.cfg(), "app": a != nil, "joined": a != nil && a.status().find("joined") == true, "runs": self.runs,
+             "queued": size(self.queue), "last": self.last}
     var sml = self.sml()
     if sml != nil && sml.hist_running() s["unread"] = sml.hist_unread()[1] end
     return s
@@ -144,14 +184,13 @@ class lp_uart_sml_lorawan
 end
 
 if global.contains("lw_hist") && global.lw_hist != nil global.lw_hist.stop() end
-if global.contains("lorawan") && global.lorawan != nil global.lorawan.stop() end
-var lw_node = compile((size(tasmota.wd) ? tasmota.wd : "/") + "lorawan_node.be", "file")()
-global.lw_hist = lp_uart_sml_lorawan(lw_node)
+global.lw_hist = lp_uart_sml_lorawan()
 
 tasmota.add_cmd("LwHist", def (cmd, idx, payload, payload_json)
   var h = global.lw_hist
   if type(payload_json) == 'instance'
-    var o = h.node.st.find("hist", {})
+    var o = {}
+    for k:h.hist.keys() o[k] = h.hist[k] end
     for k:payload_json.keys()
       if h.DEFAULTS.contains(k) o[k] = int(payload_json[k]) end
     end
@@ -159,8 +198,8 @@ tasmota.add_cmd("LwHist", def (cmd, idx, payload, payload_json)
       tasmota.resp_cmnd('{"LwHist":"refused: interval >= 1 min, max <= 115 B, period 3600|86400"}')
       return
     end
-    h.node.st["hist"] = o
-    h.node.save()
+    h.hist = o
+    h.save_cfg()
     h.schedule(h.cfg()["interval"] * 60000)
   end
   tasmota.resp_cmnd(json.dump({"LwHist": h.status()}))

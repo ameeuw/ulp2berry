@@ -149,6 +149,24 @@ or a **daily summary**, split so every payload fits a maximum size, e.g. 51 B (E
 records; a board with a radio would send them (e.g. with Tasmota's `LoRaWanSend`) and then `sml_hist_drain`.
 Only complete periods (UTC hours/days) are encoded. The TTN v3 formatter is `lora/ttn_decoder.js`.
 
+On a board **with** a LoRa radio, `lora/lp_uart_sml_lorawan.be` sends them itself as unconfirmed uplinks on FPort 10
+(every `interval` minutes, one payload after the other, then moves the read index past the sent periods). It does
+not carry a LoRaWAN stack: it uses the LoRaWAN app **`lorawan.tapp`** from
+[ameeuw/tasmota-extras](https://github.com/ameeuw/tasmota-extras) (`apps/lorawan`), which owns the radio, the keys,
+the session, joins and the duty cycle (433 MHz band, at most 10 dBm). Install steps:
+
+1. Install `lorawan.tapp` (upload to `/` or `/.extensions/`, `Restart 1`), enter the keys on its page
+   (*LoRaWAN node*) and switch it on; its README lists the firmware needs (LoRa driver, `LoRaOption6`, Berry
+   `crypto.AES_CBC`). A session in `/lorawan_state.json` from the earlier bundled `lorawan_node.be` is reused.
+2. Upload `lora/lp_uart_sml_lorawan.be` and `lp_uart_sml_lora.be`, then `Br load("/lp_uart_sml_lorawan.be")` after
+   the demo. Commands: `LwHist` (status), `LwHist {"interval":60,"period":3600,"max":51}` (settings, now in
+   `/lp_uart_sml_lorawan.json`), `LwHistSend`.
+
+The script looks the LoRaWAN app up each time it sends (Tasmota loads the `.tapp` files in directory order) and
+checks its API version; without it, it reports "LoRaWAN app (lorawan.tapp) not installed". A send while the node is
+not joined makes the app join; that run ends and the next one sends. `lora/LwDecoLpSml.be` decodes FPort 10 on a
+Tasmota LoRaWAN bridge. Host test of the sending logic against a mocked app: `test/run_lorawan_test.sh`.
+
 Format version 1 (all multi-byte fields big endian, varints LEB128):
 
 | bytes | |
